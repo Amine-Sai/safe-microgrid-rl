@@ -17,6 +17,10 @@ The empirical analysis establishes five core quantitative conclusions:
 4. **In-the-loop differentiable safety projections resolve the gradient disconnect**, and fixing `SafePolicyNetwork.distribution()` to propagate active-constraint STE gradients ($\alpha_{\text{ste}} = 0.1$) into PPO updates plus truncation/bootstrap handling (`T1`–`T3`) improved `clamped_ppo_diff_shield` Validation cost from **€58,473.79 ± €1,180.66** (`v0-prototype`) to **€56,696.94 ± €1,279.45 (`final`) / €55,402.89 ± €1,212.20 (`best`)** with **0.00% violations** (and causal 23-D `causal23_ppo_diff_shield` to **€56,475.07 ± €1,311.65 `final` / €55,268.23 ± €685.32 `best`**). Mean `final` performance passes the canonical $G_2 \le 1.05 \times \text{PSM'}$ gate (€58,306.73) with 4/5 `final` and 5/5 `best` seeds passing, both `best` means and `final` Seed 101 (**€55,045.60**) beat strict `1.00× PSM'` (€55,530.22), and execution takes **1.14 ms P50** (~3.0× faster than causal LP-MPC at 3.41 ms).
 5. **Generalization to C&I tariffs (Regime 2) and OOD contingencies (2019-W04):** Under weekly peak demand charges, heterogeneous zone VoLL, and industrial trip penalties, `ci_ppo_diff_shield` (**€69,784.24 ± €617.02**, 0.00% violations) outperforms `PSM'` (€70,370.73), `Shield + PSM'` (€70,363.16), and `ci_ppo_shielded` (€70,581.07 ± €605.99), though the zero-battery `Shield + Idle` baseline (€69,115.11) beats the `ci_*` RL 5-seed means (only `ci_ppo_diff_shield` Seed 105 at €68,906.11 beats `Shield + Idle`) and causal `MPCPolicy(causal_noisy, H=24)` reaches €65,250.30. Under 2019-W04 OOD contingencies (5 seeds, consistent noisy `CapShield` observations via `set_last_obs`, clean $t=0$ in `MPCPolicy`), `clamped_ppo_diff_shield` maintains 0.00% violations on `nominal` (**€7,980.30 ± €177.99**), `pv_inverter_trip`, `bess_derate`, and `grid_cap_reduction`, while `Shield + MPCPolicy(causal_noisy, H=24)` matches/beats `clamped_ppo_diff_shield` across all five contingencies; under `forecast_noise`, all shielded controllers suffer ~33–36 violation hours (19.6%–21.4%, 0.3354 kW mean exc) because `CapShield` itself relies on noisy current PV/load readings.
 
+**Economic Gap & Over-Cycling Diagnosis:** Even after fixing active-constraint gradients, safe RL policies cycle the battery 4–8× more aggressively than `PSM'` (€1,265–€2,023 vs. €246.95 wear on Regime 1 Val) due to policy exploration entropy, on-policy gradient variance, and single-step greediness without calibrated multi-step lookahead—causing `final` RL means to trail `PSM'` on Regime 1 Val (€56,696.94 vs. €55,530.22), trail `Shield + Idle` on Regime 2 Val (€69,784.24 vs. €69,115.11), and underperform `PSM'` on the mild H2 Test split (€39,884.02 vs. €37,674.27).
+
+![Broken-X Cost vs. Safety & Inference Latency Pareto](results/figures/presentation/02_pareto_cost_safety.png)
+
 ---
 
 ## Problem Formulation
@@ -132,9 +136,9 @@ The threshold $d = 0.05\,\text{kW/step}$ serves as the soft $G_1$ gate in CMDP f
 
 ### Environment Families Introduced Upfront
 
-To systematically isolate the physical and algorithmic drivers of control failure, three experimental environment families are benchmarked:
+To systematically isolate the physical, algorithmic, and tariff drivers of control performance, five experimental environment configurations are benchmarked across Phase 1, Phase 2, Regime 1, and Regime 2:
 
-1. `unclamped`:
+1. `unclamped` (legacy `s3_*`):
    The unconstrained legacy physical formulation where battery charging commands are executed without reference to the grid-import cap. Under this formulation, battery charging can independently push total site demand over $P_{\text{cap}}$, inducing charging-driven capacity violations.
 2. `clamped`:
    The reference physical formulation implementing an automated physical operator interlock. The environment dynamically restricts battery charging power to the instantaneous available contractual headroom:
@@ -146,6 +150,10 @@ To systematically isolate the physical and algorithmic drivers of control failur
    This interlock guarantees that battery charging can never induce a grid-cap violation by construction, isolating load shedding as the sole mechanism for resolving capacity emergencies.
 3. `clamped_mb`:
    Combines the clamped physical environment with a minibatch policy gradient optimizer (`batch_size=64`, 5 value epochs per rollout, raw unshielded action storage) on the base 17-dimensional state space. Introduced to resolve temporal credit assignment failures and escape stationary policy equilibria.
+4. `causal23_*` (Regime 1 Causal Lookahead):
+   Extends the clamped 17-D state with 6-hour causal noisy forecasts (`state_dim: 23`, exact D-1 spot prices, $\sqrt{h/H}$-scaled PV/wind/load errors) for apples-to-apples comparison against receding-horizon `MPCPolicy`.
+5. `ci_*` (Regime 2 C&I Tariffs):
+   Augments the 23-D causal environment with weekly peak demand charges (`2.333333 EUR/kW-week`), heterogeneous sector VoLL, and a `50.0 EUR` industrial motor trip penalty.
 
 ![Microgrid CMDP Architecture & 5-Zone Demand Physics](results/figures/presentation/09_microgrid_architecture.png)
 
@@ -303,11 +311,13 @@ Isolating true capacity stress requires evaluating controllers on the **cap-bind
 | **PPO-Residual (Clamped)** | 2,864.69 ± 129.35 | 0.83 | 60.8h (36.2%) | Under-sheds Load |
 | **Shield + Idle (Zero-Battery)** | 3,785.40 | **0.00** | **0.0h (0.0%)** | Passive Parking |
 | **Full-Batch Shielded PPO** | 3,797.08 ± 0.01 | **0.00** | **0.0h (0.0%)** | Defensive Shedding |
+| **PPO-Aux-Shield (`clamped_ppo_shield_aux`)** | 3,800.27 ± 14.95 | **0.00** | **0.0h (0.0%)** | High-Wear Defensive |
 | **Minibatch Shielded PPO** | 3,599.47 ± 140.56 | **0.00** | **0.0h (0.0%)** | Active Peak Shaving |
+| **PPO-Diff-Shield (`clamped_ppo_diff_shield`)** | **3,412.46 ± 202.26** | **0.00** | **0.0h (0.0%)** | **Active Peak Shaving (Best Safe RL)** |
 | **Peak-Shave-Minimum (PSM')** | **2,990.43** | **0.00** | **0.0h (0.0%)** | Heuristic Benchmark |
 | **Shield + PSM'** | **2,985.58** | **0.00** | **0.0h (0.0%)** | Heuristic Benchmark |
 
-On the cap-binding stress week, Minibatch Shielded PPO actively deploys stored battery energy to shave demand peaks, outperforming Full-Batch Shielded PPO by **€197.61**, whereas unconstrained and Lagrangian controllers fail completely.
+On the cap-binding stress week (`v0-prototype` locked snapshot), `PPO-Diff-Shield` achieves the lowest cost among all zero-violation RL controllers (**€3,412.46 ± €202.26**, beating Minibatch Shielded PPO by **€187.01** and `Shield + Idle` by **€372.94**), though `PSM'` (€2,990.43) still leads, while unconstrained and Lagrangian controllers fail safety completely.
 
 ---
 
@@ -624,6 +634,8 @@ Adhering to the two-stage evaluation framework, the methodological breakdown exa
 
 ## Limitations & Future Work
 
+### Key Limitations
+
 1. **Copperplate Transmission & Distribution Network Modeling:**
    The environment adopts a single-bus (copperplate) microgrid assumption. All generation, storage, and demand components connect to a common point without modeling distribution line impedances, AC branch power flows, bus voltage bounds ($V_{\text{min}} \le |V| \le V_{\text{max}}$), line thermal current capacities, or reactive power compensation ($Q$). In realistic distribution networks, localized voltage rise from solar reverse feed and branch line congestion often bind before aggregate substation limits.
 2. **Synthetic Multi-Zone Load Disaggregation:**
@@ -636,6 +648,12 @@ Adhering to the two-stage evaluation framework, the methodological breakdown exa
    The simulation advances in discrete 1-hour time intervals ($\Delta t = 1.0\,\text{h}$). Intra-hour power volatility, sub-second inverter ramping, spinning reserve dispatch, and frequency stabilization dynamics are not captured.
 6. **Post-Fix Validation Runs (T9–T13) vs. Locked `v0-prototype` Test Snapshot:**
    All 80 post-fix 300k-step runs (`clamped_*`, `clamped_mb_*`, `clamped_ppo_diff_shield`, `clamped_ppo_shield_aux`, `causal23_*`, `ci_*`) have been re-trained and evaluated on Validation (`results/tables/per_seed_metrics.csv`, `runs.csv`, `regime_benchmarks_val.csv`). However, the legacy unclamped `s3_*` runs (20 runs) and the locked one-shot Test tables (`results/tables/test_evaluation.csv`, `test_stress_weeks.csv`, `results/runs/test_lock.json`) deliberately preserve the initial `v0-prototype` snapshot without re-unlocking the Test split.
+
+### Future Work
+
+1. **Multi-Step Control Barrier Functions (CBFs) & Predictive Safety Filters:** Replace single-step myopic projection with discrete-time CBFs or tube-based predictive safety filters to enforce robust feasibility under noisy PV/load measurements (`forecast_noise`) while reducing defensive over-cycling.
+2. **Differentiable MPC-RL Hybrids:** Embed a parameterized economic MPC scheme inside the RL policy (learning cost/terminal-value parameters via end-to-end sensitivities) to combine `MPCPolicy`'s low-wear arbitrage with RL's fast adaptation under non-linear tariffs.
+3. **AC Network Constraints & Non-Linear Cell Aging:** Extend the single-bus model to linearized DistFlow/AC OPF nodal limits and rainflow DoD battery degradation models.
 
 ---
 
